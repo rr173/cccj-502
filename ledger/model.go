@@ -21,6 +21,19 @@
 // open and at every freeze barrier using the same two-leg recovery as
 // transfers. Freeze views expose point-in-time Balance, AvailableBalance and
 // OrderStatus queries over their checkpoints.
+//
+// Sweep implements an all-or-nothing daily collection: the available balances
+// of several source accounts spread over at least two shards are moved into one
+// destination account on another shard under a caller-supplied unique sweep ID.
+// Each participating shard commits one atomic batch holding its balance changes
+// and one durable sweep leg (key "g/<id>"), so the sweep's recovery group has one
+// leg per participating shard. The sweep ID is an idempotency key with explicit
+// conflict errors when the source set or destination changes; resending the
+// identical request returns the original SweepRecord even after balances move.
+// Reconciliation at open, freeze barriers and migration cutovers keeps a group
+// only when every leg is durable, committed and mutually consistent, reversing
+// every committed leg of any other group, so an interrupted sweep either fully
+// applies or leaves no debit and no credit, and a resend applies exactly once.
 package ledger
 
 import (

@@ -232,6 +232,13 @@ func Open(root string, cfg *Config) (*Ledger, error) {
 		bgCancel()
 		return nil, err
 	}
+	if err := l.reconcileSweeps(context.Background()); err != nil {
+		for _, db := range l.shards {
+			_ = db.Close()
+		}
+		bgCancel()
+		return nil, err
+	}
 
 	return l, nil
 }

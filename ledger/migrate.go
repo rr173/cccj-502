@@ -1204,6 +1204,9 @@ func (l *Ledger) cutoverMigration(run *migrationRun, destDB *pebble.DB) error {
 	if err := l.reconcileOrders(l.bgCtx); err != nil {
 		return fmt.Errorf("reconcile orders before cutover: %w", err)
 	}
+	if err := l.reconcileSweeps(l.bgCtx); err != nil {
+		return fmt.Errorf("reconcile sweeps before cutover: %w", err)
+	}
 	if err := l.bgCtx.Err(); err != nil {
 		return err
 	}
