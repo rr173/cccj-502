@@ -311,6 +311,9 @@ func (l *Ledger) CreateFreeze(ctx context.Context, name string) (*FreezeView, er
 		if err := l.reconcileTransfers(ctx); err != nil {
 			return err
 		}
+		if err := l.reconcileOrders(ctx); err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

@@ -150,9 +150,15 @@ func Open(root string, cfg *Config) (*Ledger, error) {
 		l.shards = append(l.shards, db)
 	}
 
-	// Reconcile any interrupted transfer before accepting new operations or
-	// creating a freeze barrier.
+	// Reconcile any interrupted transfer or order capture before accepting
+	// new operations or creating a freeze barrier.
 	if err := l.reconcileTransfers(context.Background()); err != nil {
+		for _, db := range l.shards {
+			_ = db.Close()
+		}
+		return nil, err
+	}
+	if err := l.reconcileOrders(context.Background()); err != nil {
 		for _, db := range l.shards {
 			_ = db.Close()
 		}
@@ -359,9 +365,16 @@ func (l *Ledger) Withdraw(ctx context.Context, ref AccountRef, amount int64) (in
 	if err != nil {
 		return 0, err
 	}
-	if current < amount {
-		return current, fmt.Errorf("%w: account %d/%s balance %d < %d",
-			ErrInsufficientFunds, ref.Shard, ref.Account, current, amount)
+	// Reserved amounts backing active orders are not spendable by ordinary
+	// withdrawals.
+	reserved, err := l.sumOrderReserved(db, ref.Account)
+	if err != nil {
+		return 0, err
+	}
+	available := current - reserved
+	if available < amount {
+		return current, fmt.Errorf("%w: account %d/%s available %d (balance %d, reserved %d) < %d",
+			ErrInsufficientFunds, ref.Shard, ref.Account, available, current, reserved, amount)
 	}
 	next := current - amount
 	if err := db.Set(accountKey(ref.Account), encodeBalance(next), pebble.Sync); err != nil {

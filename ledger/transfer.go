@@ -100,9 +100,16 @@ func (l *Ledger) Transfer(ctx context.Context, req TransferRequest) (*TransferRe
 	if err != nil {
 		return nil, err
 	}
-	if sourceBalance < req.Amount {
-		return nil, fmt.Errorf("%w: source %d/%s balance %d < %d",
-			ErrInsufficientFunds, req.From.Shard, req.From.Account, sourceBalance, req.Amount)
+	// Funds reserved by active orders are unavailable to ordinary transfers.
+	sourceReserved, err := l.sumOrderReserved(sourceDB, req.From.Account)
+	if err != nil {
+		return nil, err
+	}
+	sourceAvailable := sourceBalance - sourceReserved
+	if sourceAvailable < req.Amount {
+		return nil, fmt.Errorf("%w: source %d/%s available %d (balance %d, reserved %d) < %d",
+			ErrInsufficientFunds, req.From.Shard, req.From.Account,
+			sourceAvailable, sourceBalance, sourceReserved, req.Amount)
 	}
 	if sourceBalance-req.Amount < 0 {
 		return nil, fmt.Errorf("%w: arithmetic underflow", ErrInvalidRequest)

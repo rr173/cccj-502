@@ -8,6 +8,19 @@
 // Checkpoints are immutable and survive process exit and restart. Deleting a
 // freeze removes only its checkpoint directory and manifest; the active
 // shards and every other freeze remain untouched.
+//
+// The package also implements order pre-authorization (Authorize): a positive
+// amount of the payer's balance is reserved in a durable order aggregate
+// without changing the book balance, and AvailableBalance excludes all active
+// reservations. Capture applies one order-unique debit as two durable legs
+// across the payer and payee shards, atomically decreasing the payer balance
+// and the order's remaining reserve while crediting the payee. Release clears
+// an order's remaining reservation and closes it; a fully captured order
+// closes automatically. Order and debit identifiers are idempotency keys
+// with explicit conflict errors, and interrupted captures are reconciled at
+// open and at every freeze barrier using the same two-leg recovery as
+// transfers. Freeze views expose point-in-time Balance, AvailableBalance and
+// OrderStatus queries over their checkpoints.
 package ledger
 
 import (

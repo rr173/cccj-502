@@ -110,6 +110,99 @@ if err := l.DeleteFreeze("audit-2026-12"); err != nil {
 活动分片和其他冻结目录不受影响。Pebble checkpoint 优先使用硬链接；删除一个
 checkpoint 目录中的链接不会删除活动数据库或其他 checkpoint 仍引用的 inode。
 
+## 订单预授权、分批扣款与释放
+
+商家按订单分批发货时，可先用 `Authorize` 为整笔订单预留货款。预授权只登记
+订单与预留金额，**付款方账面余额不变**；`AvailableBalance` 等于账面余额减去该
+账户所有活动订单的剩余预留。普通 `Withdraw`、跨分片 `Transfer` 和其他
+`Authorize` 都只能使用可用余额，因此预留款不会被普通支出或别的订单占用。
+
+每批发货用 `Capture` 按订单内唯一的扣款号扣款，金额为正且不得超过订单余款：
+
+- 付款方分片的一个 Pebble batch 原子完成：账面余额扣减、订单
+  `Captured += amount` / `Remaining -= amount`、付款方扣款腿记录；
+- 收款方分片的第二个 batch 原子完成：收款方余额增加、收款方扣款腿记录；
+- 成功后付款方账面余额与订单预留余款同时减少，收款方收到同额款项。
+  扣款前后 `AvailableBalance` 不变（预留款转为已扣款）。
+
+订单结束时调用 `Release` 解除该订单的剩余预留并关闭订单；`Release` 不移动
+资金，只把 `Remaining` 清零并记录 `Released`。全额扣清（`Remaining == 0`）时
+`Capture` 自动把订单置为 `completed` 并关闭；`Release` 对已关闭订单幂等。
+
+```go
+ctx := context.Background()
+l, _ := ledger.Open("/var/lib/ledger", &ledger.Config{ShardCount: 2})
+defer l.Close()
+
+buyer := ledger.AccountRef{Shard: 0, Account: "alice"}
+seller := ledger.AccountRef{Shard: 1, Account: "bob"}
+_ = l.CreateAccount(ctx, buyer, 1000)
+_ = l.CreateAccount(ctx, seller, 0)
+
+// 下单：为订单 order-42 预留 300（账面仍是 1000，可用 700）。
+order, err := l.Authorize(ctx, ledger.AuthorizeRequest{
+    OrderID: "order-42", // 订单号唯一；相同请求重送返回原订单
+    From:    buyer,
+    To:      seller, // 必须在另一个分片上
+    Amount:  300,
+    Memo:    []byte("order-42"),
+})
+if err != nil {
+    log.Fatal(err)
+}
+_ = order
+
+// 第一批发货：扣 100。
+debit1, err := l.Capture(ctx, ledger.CaptureRequest{
+    OrderID: "order-42",
+    DebitID: "shipment-1", // 订单内唯一扣款号；相同请求重送返回原扣款
+    Amount:  100,
+})
+if err != nil {
+    log.Fatal(err)
+}
+_ = debit1
+
+// 第二批发货：扣 200，订单全额扣清后自动关闭（status=completed）。
+_, err = l.Capture(ctx, ledger.CaptureRequest{
+    OrderID: "order-42", DebitID: "shipment-2", Amount: 200,
+})
+if err != nil {
+    log.Fatal(err)
+}
+
+// 若只发了一部分，则在订单结束时释放剩余预留：
+//   rel, err := l.Release(ctx, "order-42")
+// rel.Status == "released"，rel.Released 为被释放的余款。
+
+book, _ := l.Balance(ctx, buyer)             // 付款方当前账面余额
+available, _ := l.AvailableBalance(ctx, buyer) // 账面 - 活动订单预留
+status, _ := l.OrderStatus(ctx, "order-42")  // Status/Reserved/Captured/Remaining/Released/Debits
+_, _, _, _ = book, available, status, err
+```
+
+幂等与冲突规则：
+
+- 相同 `OrderID` + 等价预授权请求重送，返回原 `OrderRecord`，即使订单已关闭；
+  相同 `OrderID` 但端点/金额/备注不同，返回 `ErrOrderConflict`。
+- 相同 `(OrderID, DebitID)` + 等价扣款请求重送，返回原 `DebitRecord`，即使订单
+  已关闭；相同扣款号但金额/备注不同，返回 `ErrDebitConflict`。
+- 扣款超过订单余款返回 `ErrInsufficientFunds`；对已关闭订单使用新扣款号返回
+  `ErrOrderClosed`。
+- `Release(ctx, orderID)` 对同一订单重复调用是幂等的。
+
+审计冻结视图同样支持订单时点查询：`FreezeView.AvailableBalance(ref)`、
+`FreezeView.OrderStatus(orderID)`、`FreezeView.Orders()` 和
+`FreezeView.DebitRecord(orderID, debitID)`。冻结屏障覆盖全部订单协议的跨分片
+提交阶段，因此任一冻结视图只能看到某笔扣款完整生效前或完整生效后的状态。
+
+故障恢复与转账使用同一套两腿对账：扣款的付款方 batch（含订单聚合更新）与收款方
+batch 分别 durable；进程在两笔之间中止或某个分片最新 WAL 尾部只保留部分内容时，
+重开后 `Open` 与 `CreateFreeze` 的对账会扫描扣款腿分组——两条一致的 committed
+腿视为完整扣款并保留；其余分组把已提交的腿反向冲销（恢复付款方余额与订单
+`Captured/Remaining/Debits`，腿标记 `aborted`）。因此重送原扣款只会完整生效
+一次；随后 `Release` 只释放当前余款，已经扣掉的款项不会被释放。
+
 ## 一致性模型
 
 - 每个分片的余额更新和该分片的转账腿记录在同一个 Pebble batch 中原子提交。
@@ -117,20 +210,28 @@ checkpoint 目录中的链接不会删除活动数据库或其他 checkpoint 仍
   金额和端点。
 - `Transfer` 在两个分片都以 `Sync` 提交成功后才返回成功；相同 ID 和相同请求
   的重试是幂等的。
-- `CreateFreeze` 获取跨分片转账屏障：等待所有正在提交的 `Transfer` 结束，
-  先执行恢复对账，再依次创建各分片的 Pebble checkpoint。因此 checkpoint 边界
-  上不存在只提交一条腿的跨分片转账。
-- 普通账户写入不需要该转账屏障；冻结 checkpoint 期间活动账簿仍可写入，
-  Pebble 后台 flush/compaction 也继续运行。
+- 订单预授权（`Authorize`）是付款方分片上的单个原子 batch，只写订单聚合，
+  不动账面余额；可用余额按活动订单的 `Remaining` 求和。扣款（`Capture`）包含
+  付款方原子 batch（余额 + 订单聚合 + 付款方扣款腿）和收款方原子 batch
+  （余额 + 收款方扣款腿）；`Release` 是付款方分片上的单个原子 batch。所有
+  订单写操作与转账一样持有跨分片屏障的读锁，并按账户键全局排序加锁，因此
+  并发扣款、释放、取款和转出有确定的串行先后。
+- `CreateFreeze` 获取跨分片屏障：等待所有正在提交的 `Transfer` 和订单操作结束，
+  先执行恢复对账（转账腿与扣款腿），再依次创建各分片的 Pebble checkpoint。
+  因此 checkpoint 边界上不存在只提交一条腿的跨分片转账或扣款；冻结视图上的
+  余额、可用余额和订单状态都对应同一个完整时点。
+- 普通账户写入（`Deposit`/`Withdraw`/`CreateAccount`）不需要该转账屏障；
+  冻结 checkpoint 期间活动账簿仍可写入，Pebble 后台 flush/compaction 也继续
+  运行。
 - 冻结视图以只读方式打开 checkpoint。`FreezeView` 上的点读、迭代和
-  `Transfers()` 可被多个审计读者并发使用；同一个 `Ledger` 对同名冻结共享
-  Pebble 会话并引用计数。
-- 启动和创建冻结时会扫描转账腿：两条一致的 committed leg 视为完整转账；
-  只有一条 committed leg 或状态不一致的分组会被反向冲销并标记为 aborted，
-  避免坏尾恢复后出现单边成功。
+  `Transfers()`、`Orders()`、`OrderStatus()`、`AvailableBalance()` 可被多个
+  审计读者并发使用；同一个 `Ledger` 对同名冻结共享 Pebble 会话并引用计数。
+- 启动和创建冻结时会扫描转账腿与扣款腿：两条一致的 committed leg 视为完整
+  转账/扣款；只有一条 committed leg 或状态不一致的分组会被反向冲销并标记为
+  aborted（扣款同时回滚订单聚合），避免坏尾恢复后出现单边成功或重复扣款。
 - Pebble 自身会容忍最新 WAL 中不完整的尾部记录；本包的测试通过文件系统
-  故障包装器注入半条 WAL 写入，验证此前已应答的冻结仍可读、未完整转账不会
-  出现在冻结或恢复后的活动账簿中。
+  故障包装器注入半条 WAL 写入，验证此前已应答的冻结仍可读、未完整转账/扣款
+  不会出现在冻结或恢复后的活动账簿中，且重送原扣款后只付款一次。
 
 ## 测试
 
@@ -143,3 +244,11 @@ go test -tags invariants ./ledger -count=1
 测试覆盖：命名冻结的跨重启重开、冻结后活动写入不改变视图、删除隔离、
 多写者/多审计读者/并发 compaction 守恒、幂等转账、内存文件系统，以及
 分片 WAL 坏尾注入与恢复对账。
+
+订单流程额外覆盖：预授权后账面不变/可用余额扣减、取款与转出及其他订单
+预授权只能使用可用余额、分批扣款与订单余款/自动关闭、释放幂等与 `Released`
+记账、订单号/扣款号的幂等重送与冲突拒绝、热订单并发扣款不超预留、
+混合扣款/释放/普通转出与后台 compaction 下多个时点冻结视图的守恒与
+“扣款要么完整生效要么不可见”不变量、冻结时点前后对比与跨重启重开，以及
+部分发货后分片 WAL 半条写入的故障恢复（反向冲销后重送原扣款、释放余款、
+全程只付款一次）和双腿完整但应答丢失的恢复分支。
