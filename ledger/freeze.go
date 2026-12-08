@@ -308,6 +308,13 @@ func (l *Ledger) CreateFreeze(ctx context.Context, name string) (*FreezeView, er
 		l.gate.Lock()
 		defer l.gate.Unlock()
 
+		// Hold read leases on every shard for the reconcile and checkpoint
+		// loop. A migration cutover takes gate-write first and then the
+		// shard write lease, so the two barriers are fully serialized and a
+		// checkpoint never observes a half-swapped shard handle.
+		unlockShards := l.leaseAllShardsRead()
+		defer unlockShards()
+
 		if err := l.reconcileTransfers(ctx); err != nil {
 			return err
 		}

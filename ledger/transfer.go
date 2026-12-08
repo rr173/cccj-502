@@ -46,6 +46,11 @@ func (l *Ledger) Transfer(ctx context.Context, req TransferRequest) (*TransferRe
 	l.gate.RLock()
 	defer l.gate.RUnlock()
 
+	// Acquire shard read leases after the barrier lock so the cutover's
+	// gate-write then shard-write lock order cannot deadlock.
+	unlockShards := l.leaseShardsRead(int(req.From.Shard), int(req.To.Shard))
+	defer unlockShards()
+
 	unlockAccounts := l.accountLocks.Lock(
 		accountLockKey(int(req.From.Shard), req.From.Account),
 		accountLockKey(int(req.To.Shard), req.To.Account),
@@ -166,6 +171,9 @@ func (l *Ledger) TransferStatus(ctx context.Context, id string) (*TransferStatus
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	unlockShards := l.leaseAllShardsRead()
+	defer unlockShards()
 
 	legs := make(map[int]*TransferLeg, len(l.shards))
 	for shard, db := range l.shards {

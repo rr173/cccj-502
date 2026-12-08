@@ -7,15 +7,22 @@
 
 ```text
 <root>/
+  topology.json                 # 分片序号 -> 当前物理目录的持久映射（换盘发布点）
   shards/
-    shard-00/            # 活动分片 0 的 Pebble 数据库
+    shard-00/            # 活动分片 0 的 Pebble 数据库（默认位置）
     shard-01/            # 活动分片 1 的 Pebble 数据库
+  migrations/
+    mig-<token>.json     # 每次换盘的 durable 记录（请求、新旧目录、阶段、进度）
   freezes/
     freeze-<base64(name)>/
       freeze.json        # 冻结名称、创建时间、分片 checkpoint 清单
       shard-00/          # 分片 0 的只读 Pebble checkpoint
       shard-01/          # 分片 1 的只读 Pebble checkpoint
 ```
+
+`topology.json` 不存在时，每个分片默认仍位于 `shards/shard-XX`，因此旧账簿
+无需迁移即可打开。换盘成功后拓扑中的对应条目原子改写为新目录；账簿根目录
+始终是重开的唯一入口。
 
 冻结目录名使用 URL-safe Base64 编码，因此中文名称、空格和标点都可以作为
 冻结名；`freeze.json` 中保存原始名称。
@@ -203,6 +210,78 @@ batch 分别 durable；进程在两笔之间中止或某个分片最新 WAL 尾�
 `Captured/Remaining/Debits`，腿标记 `aborted`）。因此重送原扣款只会完整生效
 一次；随后 `Release` 只释放当前余款，已经扣掉的款项不会被释放。
 
+## 在线换盘：把一个分片搬到新的空目录
+
+值班退役 A 盘时，管理员可以为**任意一个现有分片**指定一个新的空目录（通常在 B 盘
+或另一文件系统上），在服务不中断的情况下完成在线换盘。即使 B 上此前已有一份手工
+副本，只要账簿根目录的拓扑仍指向 A，服务就仍使用 A；换盘 API 负责把当前数据与
+换盘期间的持续写入完整复制到新目录，并在一个屏障点原子切换拓扑与活动句柄。
+
+```go
+ctx := context.Background()
+l, _ := ledger.Open("/var/lib/ledger", &ledger.Config{ShardCount: 2})
+defer l.Close()
+
+// newDir 必须是不存在或完全为空的目录；可以是另一块盘上的绝对路径。
+mig, err := l.MigrateShard(ctx, ledger.MigrateShardRequest{
+    ID:     "migrate-shard-0-to-b", // 可选幂等键；省略则生成
+    Shard:  0,                      // 被搬的现有分片
+    NewDir: "/mnt/b/ledger/shard-00",
+    // RemoveOldDirectory: true,    // 切换 durable 后由 API 撤走 A 上旧目录；
+                                    // 默认 false，由操作员核验后自行删除。
+})
+if err != nil {
+    log.Fatal(err)
+}
+_ = mig // mig.Status == "completed"，含 OldDir/NewDir/Attempts/进度
+```
+
+`MigrateShard` 也接受位置参数形式 `l.MigrateShard(ctx, ledger.ShardID(0),
+"/mnt/b/ledger/shard-00")`，并提供 `MoveShard`、`RelocateShard`、
+`ReplaceShardDirectory`、`SwapShardDisk`、`StartShardMigration`（返回可
+`Wait`/`Status` 的句柄）等别名。查询与清理：
+
+```go
+rec, _ := l.GetShardMigration(ctx, "migrate-shard-0-to-b") //  durable 记录
+all, _ := l.ListShardMigrations(ctx)
+dir, _ := l.ShardDirectory(0)                              // 当前生效目录
+
+// 核验新盘数据无误后，可删除该次换盘在 A 上的旧目录（幂等）：
+_, _ = l.RemoveOldShardDirectory(ctx, "migrate-shard-0-to-b")
+// 也可以直接 os.RemoveAll(mig.OldDir)；旧目录删除后，根目录重开仍指向 B。
+```
+
+换盘协议与故障语义：
+
+- **复制期间营业不中断**：后台把旧分片的完整逻辑键空间（账户、转账腿、订单、扣款
+  腿等全部前缀）按 synced batch 流式 upsert 到新目录的全新 Pebble 数据库。复制是
+  幂等的，重跑不会重复数据。旧分片始终是拓扑中的活动分片，`Deposit`/`Withdraw`、
+  跨分片 `Transfer`、`Authorize`/`Capture`/`Release` 与后台 compaction 全部照常；
+  目标盘暂时写不进存量数据（阻塞或报错）时，这些请求仍在旧分片上收到成功应答。
+- **收敛与切换**：切换点持有跨分片屏障写锁与该分片的排他读租约，先执行与开库/冻结
+  相同的两腿对账，再做最后一轮增量式全量复制并逐键逐值校验新旧逻辑状态一致，然后
+  **原子改写 `topology.json`**（临时文件 + rename + 目录 fsync）作为崩溃提交点，
+  随后替换内存中的 Pebble 句柄并关闭旧库。屏障很短；切换期间该分片的写在租约上
+  排队，其他分片不受影响。
+- **崩溃与重申请**：
+  - 换盘尚未应答时进程退出：拓扑仍指向旧目录，重开后旧分片是唯一完整账务；新目录
+    中未搬齐的数据不在拓扑中，绝不会被当作营业数据。对同一 `(Shard, NewDir)`
+    （或同一迁移 ID）再次调用 `MigrateShard` 会读取 `migrations/<id>.json` 恢复
+    记录并续跑，已复制的内容通过 upsert 复用。
+  - 换盘成功、甚至 A 上旧目录已经撤走后退出：拓扑指向新目录，只要根目录与届时有效
+    的存储还在，重开即得到唯一且完整的账务；此前确认的收支与订单/审计名称全部保留。
+  - 换盘前后的 WAL 坏尾与未应答跨分片交易仍由既有两腿对账处理：某参与方 WAL 尾部
+    只写下最后一条记录开头时，重开后该笔收付两边都保留（两腿完整）或两边都撤销
+    （只有已提交腿被反向冲销），已确认的收支不消失；原请求重送只生效一次。
+- **审计视图**：换盘前创建的冻结是自包含的 Pebble checkpoint（SST 优先硬链接、
+  WAL 复制），删除 A 上旧目录不影响其可读性，视图永远对应换盘前时点；换盘屏障与
+  冻结屏障共用同一把跨分片锁，换盘期间或之后创建的冻结同样只能看到某笔收付完整
+  生效前或完整生效后的状态，不会出现只在收付一侧发生的变动。
+- 同一进程内同一分片同时只能有一个活动换盘；对同一目标的重复申请附加到同一运行，
+  对不同目标的并发申请返回 `ErrMigrationInProgress`。新目标在首次申请时必须为空
+  （不存在或无条目），否则返回 `ErrMigrationTargetNotEmpty`；恢复自己的半成品
+  目标不受此限制。
+
 ## 一致性模型
 
 - 每个分片的余额更新和该分片的转账腿记录在同一个 Pebble batch 中原子提交。
@@ -252,3 +331,10 @@ go test -tags invariants ./ledger -count=1
 “扣款要么完整生效要么不可见”不变量、冻结时点前后对比与跨重启重开，以及
 部分发货后分片 WAL 半条写入的故障恢复（反向冲销后重送原扣款、释放余款、
 全程只付款一次）和双腿完整但应答丢失的恢复分支。
+
+在线换盘额外覆盖：新空目录上的全量逻辑复制与屏障终同步、换盘期间持续
+存款/双向跨分片转账/订单扣款在旧分片上即时成功、目标盘阻塞或注入写入
+失败后恢复/重申请续跑、并发写与后台 compaction 重叠下的守恒与幂等、
+换盘后删除 A 旧目录并从根目录重开、换盘前后命名冻结的时点隔离与
+“无单边收付”不变量、换盘后参与方 WAL 坏尾（源尾丢弃与单腿已提交两种
+分支）的两腿对账与重送一次、自动/手动清理旧目录以及同名迁移幂等重放。

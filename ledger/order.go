@@ -377,6 +377,9 @@ func (l *Ledger) Authorize(ctx context.Context, req AuthorizeRequest) (*OrderRec
 	l.gate.RLock()
 	defer l.gate.RUnlock()
 
+	unlockShard := l.leaseShardsRead(int(req.From.Shard))
+	defer unlockShard()
+
 	unlock := l.accountLocks.Lock(accountLockKey(int(req.From.Shard), req.From.Account))
 	defer unlock()
 
@@ -570,6 +573,9 @@ func (l *Ledger) AvailableBalance(ctx context.Context, ref AccountRef) (int64, e
 		return 0, err
 	}
 
+	unlockShard := l.leaseShardsRead(int(ref.Shard))
+	defer unlockShard()
+
 	unlock := l.accountLocks.Lock(accountLockKey(int(ref.Shard), ref.Account))
 	defer unlock()
 
@@ -607,6 +613,10 @@ func (l *Ledger) OrderStatus(ctx context.Context, orderID string) (*OrderRecord,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	unlockShards := l.leaseAllShardsRead()
+	defer unlockShards()
+
 	order, _, err := l.readOrderAnyShard(orderID)
 	return order, err
 }
@@ -634,6 +644,10 @@ func (l *Ledger) Orders(ctx context.Context) ([]*OrderRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	unlockShards := l.leaseAllShardsRead()
+	defer unlockShards()
+
 	orders := make([]*OrderRecord, 0)
 	for shard, db := range l.shards {
 		found, err := scanShardOrders(db)
@@ -665,6 +679,13 @@ func (l *Ledger) Capture(ctx context.Context, req CaptureRequest) (*DebitRecord,
 
 	l.gate.RLock()
 	defer l.gate.RUnlock()
+
+	// The order's home shard is not known until the locate scan, which reads
+	// every shard; take all read leases so a cutover cannot close a handle
+	// mid-scan. The cutover lock order is gate-write then shard-write, and
+	// this path takes gate-read before shard-read.
+	unlockShards := l.leaseAllShardsRead()
+	defer unlockShards()
 
 	// The order aggregate lives on the payer shard; lock both endpoint
 	// accounts so the read-decide-commit critical sections are serialized
@@ -964,6 +985,9 @@ func (l *Ledger) Release(ctx context.Context, target any) (*OrderRecord, error) 
 
 	l.gate.RLock()
 	defer l.gate.RUnlock()
+
+	unlockShards := l.leaseAllShardsRead()
+	defer unlockShards()
 
 	order, _, err := l.readOrderAnyShard(orderID)
 	if err != nil {

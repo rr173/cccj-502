@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -37,20 +38,34 @@ type Config struct {
 // Ledger is a set of independently managed Pebble shards plus a durable
 // registry of named audit freeze views.
 type Ledger struct {
-	cfg        Config
-	fs         vfs.FS
-	root       string
-	shardRoot  string
-	freezeRoot string
+	cfg          Config
+	fs           vfs.FS
+	root         string
+	shardRoot    string
+	freezeRoot   string
+	topologyPath string
+	migRoot      string
 
-	shardDirs []string
-	shards    []*pebble.DB
+	shardCount int
+	shardDirs  []string
+	shards     []*pebble.DB
+
+	// dirMu guards shardDirs (the durable topology's in-memory mirror) when a
+	// migration publishes a new shard directory.
+	dirMu sync.RWMutex
+
+	// shardLocks provides per-shard read leases for the duration of a ledger
+	// operation that uses the shard's Pebble DB and an exclusive write lease
+	// around the online cutover that swaps the DB handle and closes the
+	// retired one. Pebble forbids closing a DB concurrently with other use, so
+	// the cutover must drain every leased operation first.
+	shardLocks []sync.RWMutex
 
 	accountLocks *keyedLocks
 
 	// gate serializes the commit phases of cross-shard transfers with freeze
-	// barrier creation. Ordinary account writes do not take this gate; Pebble
-	// checkpoints also do not block normal Pebble writes.
+	// barrier creation and migration cutover. Ordinary account writes do not
+	// take this gate; Pebble checkpoints also do not block normal Pebble writes.
 	gate sync.RWMutex
 
 	// freezeMu serializes name publication and deletion.
@@ -61,6 +76,18 @@ type Ledger struct {
 	// closing tracks sessions whose last handle is closing. A new opener for
 	// the same name waits for the old Pebble directory locks to be released.
 	closing map[string]chan struct{}
+
+	// migMu guards activeMigs. At most one live migration run exists per
+	// shard; repeated applications for the same shard and target attach to it
+	// or resume its durable record after a restart.
+	migMu      sync.Mutex
+	activeMigs map[int]*migrationRun
+	migWg      sync.WaitGroup
+
+	// bgCtx is canceled by Close so background migration runs can stop at
+	// their next cancellation check.
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
 
 	sequence atomic.Uint64
 	closed   atomic.Bool
@@ -82,9 +109,17 @@ func (ledgerLogger) Fatalf(format string, args ...any) {
 // is:
 //
 //	root/
-//	  shards/shard-00/...
+//	  topology.json                 # durable shard-index -> current directory
+//	  shards/shard-00/...           # default location of each active shard
 //	  shards/shard-01/...
+//	  migrations/mig-<token>.json   # durable online-shard-migration records
 //	  freezes/freeze-<encoded-name>/freeze.json and shard-XX checkpoints
+//
+// When topology.json is absent every shard uses its historical
+// shards/shard-XX directory. A successful online relocation (MigrateShard)
+// atomically updates topology.json to the shard's new directory; the root
+// remains the stable entry point across restarts and after the old shard
+// directory is removed.
 //
 // On open, recovery reconciles transfers whose two shard commit batches were
 // not both durable. Pebble itself also recovers each shard WAL and tolerates
@@ -114,36 +149,67 @@ func Open(root string, cfg *Config) (*Ledger, error) {
 	}
 	shardRoot := fs.PathJoin(root, "shards")
 	freezeRoot := fs.PathJoin(root, "freezes")
+	topologyPath := fs.PathJoin(root, topologyManifestName)
+	migRoot := fs.PathJoin(root, migrationRootName)
 	if err := fs.MkdirAll(shardRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("ledger: create shard root: %w", err)
 	}
 	if err := fs.MkdirAll(freezeRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("ledger: create freeze root: %w", err)
 	}
+	if err := fs.MkdirAll(migRoot, 0o755); err != nil {
+		return nil, fmt.Errorf("ledger: create migration root: %w", err)
+	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	l := &Ledger{
 		cfg:          resolved,
 		fs:           fs,
 		root:         root,
 		shardRoot:    shardRoot,
 		freezeRoot:   freezeRoot,
+		topologyPath: topologyPath,
+		migRoot:      migRoot,
+		shardCount:   shardCount,
 		shardDirs:    make([]string, shardCount),
 		shards:       make([]*pebble.DB, 0, shardCount),
+		shardLocks:   make([]sync.RWMutex, shardCount),
 		accountLocks: newKeyedLocks(),
 		sessions:     make(map[string]*freezeSession),
 		closing:      make(map[string]chan struct{}),
+		activeMigs:   make(map[int]*migrationRun),
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
+	}
+
+	// The topology registry is the durable mapping from shard index to its
+	// current directory. Ledgers created before this feature have no
+	// topology file and default to the historical shards/shard-XX layout.
+	topology, err := loadTopology(fs, topologyPath)
+	if err != nil {
+		bgCancel()
+		return nil, err
+	}
+	for i := 0; i < shardCount; i++ {
+		dir := fs.PathJoin(shardRoot, fmt.Sprintf("shard-%02d", i))
+		if topology != nil {
+			if entry := topology.entry(i); entry != nil && entry.Dir != "" {
+				dir = normalizeShardDir(fs, root, entry.Dir)
+			}
+		}
+		l.shardDirs[i] = dir
 	}
 
 	opened := make([]*pebble.DB, 0, shardCount)
 	for i := 0; i < shardCount; i++ {
-		dir := fs.PathJoin(shardRoot, fmt.Sprintf("shard-%02d", i))
-		l.shardDirs[i] = dir
+		dir := l.shardDirs[i]
 		opts := l.optionsForShard(i, false)
 		db, err := pebble.Open(dir, opts)
 		if err != nil {
 			for _, openedDB := range opened {
 				_ = openedDB.Close()
 			}
+			bgCancel()
 			return nil, fmt.Errorf("ledger: open shard %d at %q: %w", i, dir, err)
 		}
 		opened = append(opened, db)
@@ -156,12 +222,14 @@ func Open(root string, cfg *Config) (*Ledger, error) {
 		for _, db := range l.shards {
 			_ = db.Close()
 		}
+		bgCancel()
 		return nil, err
 	}
 	if err := l.reconcileOrders(context.Background()); err != nil {
 		for _, db := range l.shards {
 			_ = db.Close()
 		}
+		bgCancel()
 		return nil, err
 	}
 
@@ -199,14 +267,94 @@ func (l *Ledger) ShardCount() int { return len(l.shards) }
 // Shard returns the underlying Pebble DB for a shard. It is intended for
 // advanced auditing, compaction tests, and key-range scans. Callers must not
 // bypass the ledger's transfer protocol for cross-shard transactions.
+//
+// The returned handle is the shard's current database at call time. An
+// online migration may later replace and close the retired handle; advanced
+// callers that drive repeated maintenance should re-fetch the handle per
+// operation (as CompactShard does).
 func (l *Ledger) Shard(shard ShardID) (*pebble.DB, error) {
 	if err := l.checkOpen(); err != nil {
 		return nil, err
 	}
-	if int(shard) < 0 || int(shard) >= len(l.shards) {
+	i := int(shard)
+	if i < 0 || i >= len(l.shards) {
 		return nil, fmt.Errorf("%w: shard %d out of range", ErrInvalidRequest, shard)
 	}
-	return l.shards[shard], nil
+	l.shardLocks[i].RLock()
+	db := l.shards[i]
+	l.shardLocks[i].RUnlock()
+	return db, nil
+}
+
+// ShardDirectory returns the current effective on-disk directory of shard.
+// The directory is the path recorded in the durable topology registry and is
+// the directory that will be opened on the next Ledger.Open from the same
+// root.
+func (l *Ledger) ShardDirectory(shard ShardID) (string, error) {
+	if err := l.checkOpen(); err != nil {
+		return "", err
+	}
+	i := int(shard)
+	if i < 0 || i >= len(l.shardDirs) {
+		return "", fmt.Errorf("%w: shard %d out of range", ErrInvalidRequest, shard)
+	}
+	l.dirMu.RLock()
+	dir := l.shardDirs[i]
+	l.dirMu.RUnlock()
+	return dir, nil
+}
+
+// ShardPath is an alias for ShardDirectory.
+func (l *Ledger) ShardPath(shard ShardID) (string, error) {
+	return l.ShardDirectory(shard)
+}
+
+// leaseShardsRead acquires read leases on the given shards for the duration
+// of one ledger operation. The returned unlock function releases them in
+// reverse acquisition order. Duplicate shards are acquired once and indices
+// are sorted so callers never acquire leases in conflicting orders. A read
+// lease prevents the migration cutover from swapping and closing that
+// shard's DB while the operation is using it.
+func (l *Ledger) leaseShardsRead(shards ...int) func() {
+	unique := make([]int, 0, len(shards))
+	seen := make(map[int]struct{}, len(shards))
+	for _, shard := range shards {
+		if shard < 0 || shard >= len(l.shardLocks) {
+			continue
+		}
+		if _, ok := seen[shard]; ok {
+			continue
+		}
+		seen[shard] = struct{}{}
+		unique = append(unique, shard)
+	}
+	sort.Ints(unique)
+	for _, shard := range unique {
+		l.shardLocks[shard].RLock()
+	}
+	return func() {
+		for i := len(unique) - 1; i >= 0; i-- {
+			l.shardLocks[unique[i]].RUnlock()
+		}
+	}
+}
+
+// leaseAllShardsRead acquires read leases on every shard, for operations
+// that locate records by scanning the whole topology.
+func (l *Ledger) leaseAllShardsRead() func() {
+	indices := make([]int, len(l.shardLocks))
+	for i := range l.shardLocks {
+		indices[i] = i
+	}
+	return l.leaseShardsRead(indices...)
+}
+
+// leaseShardWrite acquires the exclusive cutover lease for one shard. It
+// drains every operation holding a read lease on the shard; the caller may
+// then swap the DB handle and close the retired database safely.
+func (l *Ledger) leaseShardWrite(shard int) func() {
+	l.shardLocks[shard].Lock()
+	return func() { l.shardLocks[shard].Unlock() }
 }
 
 func (l *Ledger) checkOpen() error {
@@ -233,6 +381,14 @@ func (l *Ledger) Close() error {
 	if !l.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	// Stop any background migration run before closing the shard databases.
+	// A run that is blocked inside an uninterruptible filesystem write is
+	// expected to be unblocked by the caller before Close.
+	if l.bgCancel != nil {
+		l.bgCancel()
+	}
+	l.migWg.Wait()
+
 	var errs []error
 	for _, db := range l.shards {
 		if err := db.Close(); err != nil {
@@ -267,6 +423,10 @@ func (l *Ledger) Balance(ctx context.Context, ref AccountRef) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+
+	unlockShard := l.leaseShardsRead(int(ref.Shard))
+	defer unlockShard()
+
 	value, err := dbGet(l.shards[ref.Shard], accountKey(ref.Account))
 	if isNotFound(err) {
 		return 0, nil
@@ -296,6 +456,9 @@ func (l *Ledger) CreateAccount(ctx context.Context, ref AccountRef, initial int6
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	unlockShard := l.leaseShardsRead(int(ref.Shard))
+	defer unlockShard()
 
 	unlock := l.accountLocks.Lock(accountLockKey(int(ref.Shard), ref.Account))
 	defer unlock()
@@ -327,6 +490,9 @@ func (l *Ledger) Deposit(ctx context.Context, ref AccountRef, amount int64) (int
 		return 0, err
 	}
 
+	unlockShard := l.leaseShardsRead(int(ref.Shard))
+	defer unlockShard()
+
 	unlock := l.accountLocks.Lock(accountLockKey(int(ref.Shard), ref.Account))
 	defer unlock()
 
@@ -356,6 +522,9 @@ func (l *Ledger) Withdraw(ctx context.Context, ref AccountRef, amount int64) (in
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+
+	unlockShard := l.leaseShardsRead(int(ref.Shard))
+	defer unlockShard()
 
 	unlock := l.accountLocks.Lock(accountLockKey(int(ref.Shard), ref.Account))
 	defer unlock()
@@ -404,5 +573,7 @@ func (l *Ledger) CompactShard(ctx context.Context, shard ShardID) error {
 	if int(shard) < 0 || int(shard) >= len(l.shards) {
 		return fmt.Errorf("%w: shard %d out of range", ErrInvalidRequest, shard)
 	}
+	unlock := l.leaseShardsRead(int(shard))
+	defer unlock()
 	return l.shards[shard].Compact(ctx, nil, nil, true)
 }
